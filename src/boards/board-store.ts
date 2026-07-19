@@ -5,7 +5,9 @@ import type {
   BoardSnapshot,
   BoardWidgetContent,
   BoardWidgetMaterializedPutParams,
+  BoardWidgetDeclared,
 } from "../../packages/gateway-protocol/src/index.js";
+import { boardDeclarationIsSubset, normalizeBoardWidgetDeclared } from "./board-capabilities.js";
 import {
   applyBoardOps,
   BOARD_SIZE_PRESETS,
@@ -21,6 +23,7 @@ type BoardWidgetHtmlDocument = {
   sha256: string;
   viewGeneration: string;
   grantState: "none" | "pending" | "granted" | "rejected";
+  declared?: BoardWidgetDeclared;
 };
 type BoardWidgetMcpAppDocument = {
   descriptor: BoardMcpAppDescriptor;
@@ -73,6 +76,16 @@ export function cloneBoardSnapshot(snapshot: BoardSnapshot): BoardSnapshot {
       ...(widget.declaredSummary !== undefined
         ? { declaredSummary: [...widget.declaredSummary] }
         : {}),
+      ...(widget.declared !== undefined
+        ? {
+            declared: {
+              ...(widget.declared.netOrigins
+                ? { netOrigins: [...widget.declared.netOrigins] }
+                : {}),
+              ...(widget.declared.tools ? { tools: [...widget.declared.tools] } : {}),
+            },
+          }
+        : {}),
     })),
   };
 }
@@ -81,7 +94,7 @@ function createBoardWidgetDocument(
   content: BoardWidgetContent,
   revision: number,
   grantState: BoardWidgetHtmlDocument["grantState"],
-  declaredTools: readonly string[],
+  declared: BoardWidgetDeclared | undefined,
   instanceId: string,
 ): StoredBoardWidgetDocument {
   if (content.kind === "html") {
@@ -91,13 +104,14 @@ function createBoardWidgetDocument(
       sha256: createHash("sha256").update(content.html).digest("hex"),
       viewGeneration: instanceId,
       grantState,
+      ...(declared ? { declared } : {}),
     };
   }
   return {
     descriptor: { ...content.descriptor },
     revision,
     grantState,
-    declaredTools: [...declaredTools],
+    declaredTools: [...(declared?.tools ?? [])],
     grantGeneration: instanceId,
   };
 }
@@ -134,8 +148,11 @@ export function boardWidgetGrantScopeMatches(
 export function createBoardWidgetPutSnapshot(
   prior: BoardSnapshot,
   params: BoardWidgetMaterializedPutParams,
-  grantScopeMatches = true,
-  instanceId?: string,
+  context: {
+    grantScopeMatches?: boolean;
+    grantedSha256?: string;
+    instanceId?: string;
+  } = {},
 ): BoardSnapshot {
   if (
     params.content.kind === "html" &&
@@ -163,13 +180,21 @@ export function createBoardWidgetPutSnapshot(
   }
   const size = BOARD_SIZE_PRESETS[(params.placement?.size ?? "md") as BoardSize];
   const widgetRevision = (existing?.revision ?? 0) + 1;
-  const declaredSummary = createBoardDeclaredSummary(params.declared);
-  // A grant follows new bytes only when every declared capability was already approved.
-  // Any widening must return to pending before the widget can be served.
+  const declared = normalizeBoardWidgetDeclared(params.declared);
+  const declaredSummary = createBoardDeclaredSummary(declared);
+  const contentSha256 =
+    params.content.kind === "html"
+      ? createHash("sha256").update(params.content.html).digest("hex")
+      : undefined;
+  // HTML grants are frozen to approved bytes. MCP App grants stay within the
+  // source server. Either kind may narrow, but never widen, its declaration.
   const preservesGrant =
-    grantScopeMatches &&
+    declared !== undefined &&
     existing?.grantState === "granted" &&
-    (declaredSummary ?? []).every((entry) => existing.declaredSummary?.includes(entry));
+    (params.content.kind === "html"
+      ? contentSha256 === context.grantedSha256
+      : context.grantScopeMatches !== false) &&
+    boardDeclarationIsSubset(declared, existing.declared);
   layout = insertBoardWidget(
     layout,
     {
@@ -186,8 +211,9 @@ export function createBoardWidgetPutSnapshot(
       position: existing?.position ?? layout.widgets.length,
       grantState: preservesGrant ? "granted" : declaredSummary ? "pending" : "none",
       revision: widgetRevision,
-      ...(instanceId ? { instanceId } : {}),
+      ...(context.instanceId ? { instanceId: context.instanceId } : {}),
       ...(declaredSummary ? { declaredSummary } : {}),
+      ...(declared ? { declared } : {}),
     },
     {
       tabId,
@@ -196,7 +222,9 @@ export function createBoardWidgetPutSnapshot(
     },
   );
   if (!declaredSummary) {
-    delete layout.widgets.find((widget) => widget.name === params.name)!.declaredSummary;
+    const widget = layout.widgets.find((candidate) => candidate.name === params.name)!;
+    delete widget.declaredSummary;
+    delete widget.declared;
   }
   return {
     sessionKey: params.sessionKey,
@@ -274,33 +302,50 @@ export class InMemoryBoardStore implements BoardStore {
   }
 
   putWidget(params: BoardWidgetMaterializedPutParams): BoardSnapshot {
-    const current = this.boards.get(params.sessionKey);
-    const prior = current?.snapshot ?? emptyBoardSnapshot(params.sessionKey);
-    const existingDocument = current?.documents.get(params.name);
+    const declared = normalizeBoardWidgetDeclared(params.declared);
+    const canonicalParams: BoardWidgetMaterializedPutParams = { ...params };
+    if (declared) {
+      canonicalParams.declared = declared;
+    } else {
+      delete canonicalParams.declared;
+    }
+    const current = this.boards.get(canonicalParams.sessionKey);
+    const prior = current?.snapshot ?? emptyBoardSnapshot(canonicalParams.sessionKey);
+    const existingDocument = current?.documents.get(canonicalParams.name);
+    const grantedSha256 =
+      existingDocument && "html" in existingDocument && existingDocument.grantState === "granted"
+        ? existingDocument.sha256
+        : undefined;
     const grantScopeMatches = existingDocument
       ? boardWidgetGrantScopeMatches(
           "html" in existingDocument
             ? { kind: "html" }
             : { kind: "mcp-app", serverName: existingDocument.descriptor.serverName },
-          params.content,
+          canonicalParams.content,
         )
       : true;
     const instanceId = randomBytes(16).toString("hex");
-    const snapshot = createBoardWidgetPutSnapshot(prior, params, grantScopeMatches, instanceId);
+    const snapshot = createBoardWidgetPutSnapshot(prior, canonicalParams, {
+      grantScopeMatches,
+      grantedSha256,
+      instanceId,
+    });
     const documents = new Map(current?.documents ?? []);
-    const widgetRevision = snapshot.widgets.find((widget) => widget.name === params.name)!.revision;
-    const widget = snapshot.widgets.find((candidate) => candidate.name === params.name)!;
+    const widgetRevision = snapshot.widgets.find(
+      (widget) => widget.name === canonicalParams.name,
+    )!.revision;
+    const widget = snapshot.widgets.find((candidate) => candidate.name === canonicalParams.name)!;
     documents.set(
-      params.name,
+      canonicalParams.name,
       createBoardWidgetDocument(
-        params.content,
+        canonicalParams.content,
         widgetRevision,
         widget.grantState,
-        params.declared?.tools ?? [],
+        declared,
         instanceId,
       ),
     );
-    this.boards.set(params.sessionKey, { snapshot, documents });
+    this.boards.set(canonicalParams.sessionKey, { snapshot, documents });
     return cloneBoardSnapshot(snapshot);
   }
 
@@ -336,7 +381,19 @@ export class InMemoryBoardStore implements BoardStore {
       return undefined;
     }
     return "html" in document
-      ? { ...document }
+      ? {
+          ...document,
+          ...(document.declared
+            ? {
+                declared: {
+                  ...(document.declared.netOrigins
+                    ? { netOrigins: [...document.declared.netOrigins] }
+                    : {}),
+                  ...(document.declared.tools ? { tools: [...document.declared.tools] } : {}),
+                },
+              }
+            : {}),
+        }
       : {
           descriptor: { ...document.descriptor },
           revision: document.revision,
