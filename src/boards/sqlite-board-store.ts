@@ -550,15 +550,11 @@ export class SqliteBoardStore implements BoardStore {
                 canonicalParams.content,
               )
           : true;
-        const next = createBoardWidgetPutSnapshot(
-          previous.snapshot,
-          canonicalParams,
-          {
-            grantedSha256: existing?.granted_sha ?? undefined,
-            grantScopeMatches,
-            instanceId: viewGeneration,
-          },
-        );
+        const next = createBoardWidgetPutSnapshot(previous.snapshot, canonicalParams, {
+          grantedSha256: existing?.granted_sha ?? undefined,
+          grantScopeMatches,
+          instanceId: viewGeneration,
+        });
         const widget = next.widgets.find((candidate) => candidate.name === canonicalParams.name)!;
         const now = Date.now();
         upsertTabs(transactionDatabase, previous, next);
@@ -641,11 +637,7 @@ export class SqliteBoardStore implements BoardStore {
             .set({
               grant_state: decision,
               granted_sha: decision === "granted" ? row.sha256 : null,
-              manifest: serializeManifest(
-                declared,
-                decision,
-                manifest.mcpAppGrantGeneration,
-              ),
+              manifest: serializeManifest(declared, decision, manifest.mcpAppGrantGeneration),
               updated_at: Date.now(),
             })
             .where("session_key", "=", resolved.sessionKey)
@@ -737,10 +729,7 @@ export class SqliteBoardStore implements BoardStore {
         return {
           descriptor: parseDescriptor(row.descriptor_json),
           revision: row.revision,
-          grantState: effectiveGrantState(
-            row.grant_state as BoardWidget["grantState"],
-            manifest,
-          ),
+          grantState: effectiveGrantState(row.grant_state as BoardWidget["grantState"], manifest),
           declaredTools: manifest.declared?.tools ?? [],
           ...(manifest.mcpAppGrantGeneration
             ? { grantGeneration: manifest.mcpAppGrantGeneration }
